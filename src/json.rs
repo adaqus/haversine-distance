@@ -1,3 +1,5 @@
+use proc_macros::profile;
+
 /// Naive parser for JSON string containing pairs of points. The only supported format is:
 /// ```json
 /// {"pairs":[
@@ -5,6 +7,7 @@
 ///    {"x0":147.7268925813784790, "y0":-29.2567384522948117, "x1":163.0052293198308462, "y1":-3.9442208853715357}
 /// ]}
 /// ```
+#[profile]
 pub fn parse_pairs(input: &[u8]) -> Result<Vec<[f64; 4]>, Box<dyn std::error::Error>> {
     naive_validate_json(input)?;
 
@@ -54,6 +57,7 @@ pub fn parse_pairs(input: &[u8]) -> Result<Vec<[f64; 4]>, Box<dyn std::error::Er
 /// Assumptions:
 /// - only ASCII characters
 /// - no [] and {} characters in keys and values
+#[profile]
 fn naive_validate_json(input: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     let mut stack = Vec::new();
     for byte in input {
