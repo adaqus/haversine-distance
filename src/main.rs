@@ -46,12 +46,14 @@ fn run() {
 }
 
 fn main() {
+    // Calibrate once, before profiling starts, so the 200ms sleep is not part of the report.
+    let tsc_hz = profiler::tsc_frequency_calibrated();
+
     let measurement_start = profiler::read_tsc();
     let measurement_end = profiler::read_tsc();
 
+    profiler::begin_profiling();
     run();
-
-    let tsc_hz = profiler::tsc_frequency_calibrated();
 
     let measurment_ticks = measurement_end - measurement_start;
     let measurment_ns = profiler::ticks_to_ns(measurment_ticks, tsc_hz);
@@ -59,11 +61,11 @@ fn main() {
     println!();
     println!("CPU frequency: {} MHz", tsc_hz / 1_000_000);
     println!(
-        "Measurement overhead: {} ticks ({} ns)",
+        "TSC read overhead: {} ticks ({} ns)",
         measurment_ticks, measurment_ns
     );
 
-    print_profiler_report();
+    print_profiler_report(tsc_hz);
 }
 
 #[profile]

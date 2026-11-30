@@ -1,119 +1,192 @@
 use std::{
-    arch::x86_64::{_mm_lfence, _rdtsc},
-    mem::MaybeUninit,
+    arch::x86_64::_rdtsc,
+    cell::RefCell,
+    cmp::Reverse,
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
+/// Maximum number of distinct profiled functions.
+pub const MAX_ANCHORS: usize = 1024;
+const ROOT: usize = 0;
+const NONE: usize = usize::MAX;
+
+/// Global anchor id counter.
+static NEXT_ANCHOR_ID: AtomicUsize = AtomicUsize::new(1);
+
 thread_local! {
-    pub static PROFILE_STACK: std::cell::RefCell<ProfileStack> = const { std::cell::RefCell::new(ProfileStack::new()) };
-    pub static PROFILE_LOG: std::cell::RefCell<Vec<Measurement>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PROFILER: RefCell<Profiler> = const { RefCell::new(Profiler::new()) };
 }
 
-pub type FnName = &'static str;
-
-pub struct ProfileStack {
-    pub index: usize,
-    pub stack: [MaybeUninit<FnName>; 256],
+/// Per-function totals, used by the flat view.
+#[derive(Clone, Copy)]
+struct Anchor {
+    name: &'static str,
+    hits: u64,
+    exclusive: u64,
+    inclusive: u64,
 }
 
-impl ProfileStack {
-    pub const fn new() -> Self {
+impl Anchor {
+    const EMPTY: Self = Self {
+        name: "",
+        hits: 0,
+        exclusive: 0,
+        inclusive: 0,
+    };
+}
+
+/// Node of the calling context tree (one node per distinct call path)
+struct TreeNode {
+    anchor: usize,
+    first_child: usize,
+    next_sibling: usize,
+    hits: u64,
+    inclusive: u64,
+}
+
+impl TreeNode {
+    const fn new(anchor: usize, next_sibling: usize) -> Self {
         Self {
-            index: 0,
-            stack: [MaybeUninit::uninit(); 256],
+            anchor,
+            first_child: NONE,
+            next_sibling,
+            hits: 0,
+            inclusive: 0,
+        }
+    }
+}
+
+struct Profiler {
+    anchors: [Anchor; MAX_ANCHORS],
+    nodes: Vec<TreeNode>,
+    current_anchor: usize,
+    current_node: usize,
+    start_tsc: u64,
+}
+
+impl Profiler {
+    const fn new() -> Self {
+        Self {
+            anchors: [Anchor::EMPTY; MAX_ANCHORS],
+            nodes: Vec::new(),
+            current_anchor: ROOT,
+            current_node: ROOT,
+            start_tsc: 0,
         }
     }
 
-    pub fn push(&mut self, name: FnName) {
-        if self.index < self.stack.len() {
-            self.stack[self.index] = MaybeUninit::new(name);
-            self.index += 1;
-        } else {
-            panic!("Profile stack overflow");
+    #[inline(always)]
+    fn child_node(&mut self, parent: usize, anchor: usize) -> usize {
+        if self.nodes.is_empty() {
+            self.nodes.push(TreeNode::new(ROOT, NONE));
         }
+
+        let mut child = self.nodes[parent].first_child;
+        while child != NONE {
+            if self.nodes[child].anchor == anchor {
+                return child;
+            }
+            child = self.nodes[child].next_sibling;
+        }
+
+        let id = self.nodes.len();
+        let next_sibling = self.nodes[parent].first_child;
+        self.nodes.push(TreeNode::new(anchor, next_sibling));
+        self.nodes[parent].first_child = id;
+        id
     }
 
-    pub fn pop(&mut self) -> Option<FnName> {
-        if self.index > 0 {
-            self.index -= 1;
-            let name = unsafe { self.stack[self.index].assume_init() };
-            Some(name)
-        } else {
-            None
+    fn children_sorted(&self, node: usize) -> Vec<usize> {
+        let mut children = Vec::new();
+        let mut child = self.nodes.get(node).map_or(NONE, |n| n.first_child);
+        while child != NONE {
+            children.push(child);
+            child = self.nodes[child].next_sibling;
         }
+        children.sort_by_key(|&c| Reverse(self.nodes[c].inclusive));
+        children
     }
+}
 
-    pub fn last(&self) -> Option<FnName> {
-        if self.index > 0 {
-            Some(unsafe { self.stack[self.index - 1].assume_init() })
-        } else {
-            None
-        }
+pub fn register_anchor(slot: &AtomicUsize) -> usize {
+    let new_id = NEXT_ANCHOR_ID.fetch_add(1, Ordering::Relaxed);
+    assert!(
+        new_id < MAX_ANCHORS,
+        "Too many profiled functions (max {})",
+        MAX_ANCHORS - 1
+    );
+    match slot.compare_exchange(0, new_id, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => new_id,
+        Err(existing) => existing,
     }
 }
 
 pub struct Guard {
-    pub name: &'static str,
-    pub start: u64,
-    pub end: u64,
-}
-
-pub struct Measurement {
-    pub name: &'static str,
-    pub parent_name: Option<&'static str>,
-    pub delta: u64,
-}
-
-impl Measurement {
-    pub fn new(name: &'static str, parent_name: Option<&'static str>, delta: u64) -> Self {
-        Self {
-            name,
-            parent_name,
-            delta,
-        }
-    }
+    anchor: usize,
+    parent_anchor: usize,
+    old_inclusive: u64,
+    node: usize,
+    parent_node: usize,
+    start: u64,
 }
 
 impl Guard {
-    pub fn new(name: &'static str) -> Self {
-        let start = read_tsc();
+    #[inline(always)]
+    pub fn new(anchor: usize, name: &'static str) -> Self {
+        let (parent_anchor, old_inclusive, node, parent_node) = PROFILER.with_borrow_mut(|p| {
+            let parent_anchor = std::mem::replace(&mut p.current_anchor, anchor);
+            let parent_node = p.current_node;
+            let node = p.child_node(parent_node, anchor);
+            p.current_node = node;
+
+            let a = &mut p.anchors[anchor];
+            a.name = name;
+            (parent_anchor, a.inclusive, node, parent_node)
+        });
+
         Self {
-            name,
-            start,
-            end: 0,
+            anchor,
+            parent_anchor,
+            old_inclusive,
+            node,
+            parent_node,
+            // Minimize overhead of initializing the guard
+            start: read_tsc(),
         }
     }
 }
 
 impl Drop for Guard {
+    #[inline(always)]
     fn drop(&mut self) {
-        self.end = read_tsc();
-        let cpu_ticks = self.end.wrapping_sub(self.start);
+        let elapsed = read_tsc().wrapping_sub(self.start);
 
-        PROFILE_STACK.with(|stack| {
-            let mut stack_b = stack.borrow_mut();
-            // Remove this stack frame from the stack
-            let _ = stack_b.pop();
+        PROFILER.with_borrow_mut(|p| {
+            p.current_anchor = self.parent_anchor;
+            p.current_node = self.parent_node;
 
-            let parent_name = stack_b.last();
+            let parent = &mut p.anchors[self.parent_anchor];
+            parent.exclusive = parent.exclusive.wrapping_sub(elapsed);
 
-            let measurement = Measurement::new(self.name, parent_name, cpu_ticks);
-            PROFILE_LOG.with(|log| {
-                log.borrow_mut().push(measurement);
-            });
+            let a = &mut p.anchors[self.anchor];
+            a.exclusive = a.exclusive.wrapping_add(elapsed);
+
+            a.inclusive = self.old_inclusive + elapsed;
+            a.hits += 1;
+
+            let n = &mut p.nodes[self.node];
+            n.inclusive += elapsed;
+            n.hits += 1;
         });
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn read_tsc() -> u64 {
-    unsafe {
-        _mm_lfence();
-        let tsc = _rdtsc();
-        _mm_lfence();
-        tsc
-    }
+    // No lfence: for function-level timing the reordering error is negligible
+    unsafe { _rdtsc() }
 }
 
 pub fn tsc_frequency_calibrated() -> u64 {
@@ -136,77 +209,85 @@ pub fn ticks_to_ns(ticks: u64, tsc_hz: u64) -> u64 {
     ((ticks as u128 * 1_000_000_000) / tsc_hz as u128) as u64
 }
 
-pub fn print_profiler_report() {
-    println!("\nProfiler report:");
-    PROFILE_LOG.with(|log| {
-        print_tree(log);
+fn ticks_to_ms(ticks: u64, tsc_hz: u64) -> f64 {
+    ticks as f64 * 1000.0 / tsc_hz as f64
+}
+
+fn pct(part: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / total as f64
+    }
+}
+
+fn display_name(name: &str) -> &str {
+    name.split_once("::").map_or(name, |(_, rest)| rest)
+}
+
+pub fn begin_profiling() {
+    PROFILER.with_borrow_mut(|p| p.start_tsc = read_tsc());
+}
+
+pub fn print_profiler_report(tsc_hz: u64) {
+    let end_tsc = read_tsc();
+
+    PROFILER.with_borrow(|p| {
+        let roots = p.children_sorted(ROOT);
+        let profiled: u64 = roots.iter().map(|&r| p.nodes[r].inclusive).sum();
+        let total = if p.start_tsc != 0 {
+            end_tsc.wrapping_sub(p.start_tsc).max(profiled)
+        } else {
+            profiled
+        };
+
+        println!(
+            "\nProfiler report (total {:.3}ms, {} ticks)",
+            ticks_to_ms(total, tsc_hz),
+            total
+        );
+
+        println!("\nCall tree:");
+        for root in roots {
+            print_tree_node(p, root, "", None, total, tsc_hz);
+        }
+
+        println!("\nFlat profile:");
+        println!(
+            "{:>12} {:>7} {:>12} {:>7} {:>10}  function",
+            "self ms", "self %", "total ms", "total %", "calls"
+        );
+        let mut anchors: Vec<&Anchor> = p.anchors[1..].iter().filter(|a| a.hits > 0).collect();
+        anchors.sort_by_key(|a| Reverse(a.exclusive));
+        for a in anchors {
+            println!(
+                "{:>12.3} {:>6.2}% {:>12.3} {:>6.2}% {:>10}  {}",
+                ticks_to_ms(a.exclusive, tsc_hz),
+                pct(a.exclusive, total),
+                ticks_to_ms(a.inclusive, tsc_hz),
+                pct(a.inclusive, total),
+                a.hits,
+                display_name(a.name)
+            );
+        }
+        let unprofiled = total - profiled;
+        println!(
+            "{:>12.3} {:>6.2}% {:>12} {:>7} {:>10}  (outside profiled functions)",
+            ticks_to_ms(unprofiled, tsc_hz),
+            pct(unprofiled, total),
+            "",
+            "",
+            ""
+        );
     });
 }
 
-use std::cell::RefCell;
-use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
-
-const SEP: &str = "/";
-
-#[derive(Default)]
-struct Node<'a> {
-    total: u64,
-    calls: u64,
-    children: Vec<&'a str>,
-}
-
-pub fn print_tree(log: &RefCell<Vec<Measurement>>) {
-    let log = log.borrow();
-
-    // Same path measured N times -> one node with summed time and N calls.
-    let mut nodes: HashMap<&str, Node> = HashMap::new();
-    for m in log.iter() {
-        let n = nodes.entry(m.name).or_default();
-        n.total += m.delta;
-        n.calls += 1;
-    }
-
-    let mut edges: HashSet<(&str, &str)> = HashSet::new();
-    let mut roots: Vec<&str> = Vec::new();
-    for m in log.iter() {
-        match m.parent_name {
-            Some(p) if nodes.contains_key(p) => {
-                if edges.insert((p, m.name)) {
-                    nodes.get_mut(p).unwrap().children.push(m.name);
-                }
-            }
-            _ => {
-                if !roots.contains(&m.name) {
-                    roots.push(m.name);
-                }
-            }
-        }
-    }
-
-    let totals: HashMap<&str, u64> = nodes.iter().map(|(k, v)| (*k, v.total)).collect();
-    for node in nodes.values_mut() {
-        node.children.sort_by_key(|c| Reverse(totals[c]));
-    }
-    roots.sort_by_key(|r| Reverse(totals[r]));
-
-    let tsc_hz = tsc_frequency_calibrated();
-
-    for root in roots {
-        print_node(root, &nodes, "", None, None, tsc_hz);
-    }
-}
-
-fn label(path: &str) -> &str {
-    path.rsplit(SEP).next().unwrap_or(path)
-}
-
-fn print_node(
-    path: &str,
-    nodes: &HashMap<&str, Node>,
+fn print_tree_node(
+    p: &Profiler,
+    node_id: usize,
     prefix: &str,
     last: Option<bool>,
-    parent_total: Option<u64>,
+    total: u64,
     tsc_hz: u64,
 ) {
     let (connector, child_prefix) = match last {
@@ -215,31 +296,23 @@ fn print_node(
         Some(false) => ("├── ", format!("{prefix}│   ")),
     };
 
-    let node = &nodes[path];
-    let child_sum: u64 = node.children.iter().map(|c| nodes[c].total).sum();
-    let self_time = node.total.saturating_sub(child_sum);
-    let pct = parent_total
-        .filter(|&t| t > 0)
-        .map(|t| format!(" ({:.1}%)", node.total as f64 * 100.0 / t as f64))
-        .unwrap_or_default();
+    let node = &p.nodes[node_id];
+    let children = p.children_sorted(node_id);
+    let child_sum: u64 = children.iter().map(|&c| p.nodes[c].inclusive).sum();
+    // Children run strictly inside the parent's measured window, so this cannot underflow.
+    let self_time = node.inclusive - child_sum;
 
     println!(
-        "{prefix}{connector}{}  total={}ms self={}ms calls={}{pct}",
-        label(path),
-        ticks_to_ns(node.total, tsc_hz) / 1_000_000,
-        ticks_to_ns(self_time, tsc_hz) / 1_000_000,
-        node.calls
+        "{prefix}{connector}{}  total={:.3}ms ({:.2}%) self={:.3}ms calls={}",
+        display_name(p.anchors[node.anchor].name),
+        ticks_to_ms(node.inclusive, tsc_hz),
+        pct(node.inclusive, total),
+        ticks_to_ms(self_time, tsc_hz),
+        node.hits
     );
 
-    let n = node.children.len();
-    for (i, child) in node.children.iter().enumerate() {
-        print_node(
-            child,
-            nodes,
-            &child_prefix,
-            Some(i + 1 == n),
-            Some(node.total),
-            tsc_hz,
-        );
+    let n = children.len();
+    for (i, &child) in children.iter().enumerate() {
+        print_tree_node(p, child, &child_prefix, Some(i + 1 == n), total, tsc_hz);
     }
 }
