@@ -13,24 +13,15 @@ pub fn profile(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let expanded = quote! {
         #visibility #sig {
-            let call_path = crate::profiler::PROFILE_STACK.with(|stack| {
-                let stack_b = stack.borrow();
-                stack_b.iter().map(|frame| frame.name.as_str()).collect::<Vec<_>>().join("/")
-            });
-
-            let frame_name = format!("{}/{}", call_path, stringify!(#fn_name));
-            let frame = crate::profiler::Frame {
-                name: frame_name.clone(),
-            };
-            let __guard = crate::profiler::Guard::new(frame_name);
+            static FRAME_NAME: &'static str = stringify!(#fn_name);
             crate::profiler::PROFILE_STACK.with(|stack| {
                 let mut stack_b = stack.borrow_mut();
-                stack_b.push(frame);
+                stack_b.push(FRAME_NAME);
             });
+
+            let __guard = crate::profiler::Guard::new(FRAME_NAME);
             
-            let result = (|| #block)();
-            
-            result
+            #block
         }
     };
 

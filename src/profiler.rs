@@ -1,32 +1,72 @@
 use std::{
     arch::x86_64::{_mm_lfence, _rdtsc},
+    mem::MaybeUninit,
     thread,
     time::{Duration, Instant},
 };
 
 thread_local! {
-    pub static PROFILE_STACK: std::cell::RefCell<Vec<Frame>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub static PROFILE_STACK: std::cell::RefCell<ProfileStack> = const { std::cell::RefCell::new(ProfileStack::new()) };
     pub static PROFILE_LOG: std::cell::RefCell<Vec<Measurement>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-pub struct Frame {
-    pub name: String,
+pub type FnName = &'static str;
+
+pub struct ProfileStack {
+    pub index: usize,
+    pub stack: [MaybeUninit<FnName>; 256],
+}
+
+impl ProfileStack {
+    pub const fn new() -> Self {
+        Self {
+            index: 0,
+            stack: [MaybeUninit::uninit(); 256],
+        }
+    }
+
+    pub fn push(&mut self, name: FnName) {
+        if self.index < self.stack.len() {
+            self.stack[self.index] = MaybeUninit::new(name);
+            self.index += 1;
+        } else {
+            panic!("Profile stack overflow");
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<FnName> {
+        if self.index > 0 {
+            self.index -= 1;
+            let name = unsafe { self.stack[self.index].assume_init() };
+            Some(name)
+        } else {
+            None
+        }
+    }
+
+    pub fn last(&self) -> Option<FnName> {
+        if self.index > 0 {
+            Some(unsafe { self.stack[self.index - 1].assume_init() })
+        } else {
+            None
+        }
+    }
 }
 
 pub struct Guard {
-    pub name: String,
+    pub name: &'static str,
     pub start: u64,
     pub end: u64,
 }
 
 pub struct Measurement {
-    pub name: String,
-    pub parent_name: Option<String>,
+    pub name: &'static str,
+    pub parent_name: Option<&'static str>,
     pub delta: u64,
 }
 
 impl Measurement {
-    pub fn new(name: String, parent_name: Option<String>, delta: u64) -> Self {
+    pub fn new(name: &'static str, parent_name: Option<&'static str>, delta: u64) -> Self {
         Self {
             name,
             parent_name,
@@ -36,7 +76,7 @@ impl Measurement {
 }
 
 impl Guard {
-    pub fn new(name: String) -> Self {
+    pub fn new(name: &'static str) -> Self {
         let start = read_tsc();
         Self {
             name,
@@ -56,9 +96,9 @@ impl Drop for Guard {
             // Remove this stack frame from the stack
             let _ = stack_b.pop();
 
-            let parent_name = stack_b.last().map(|parent_call| parent_call.name.clone());
+            let parent_name = stack_b.last();
 
-            let measurement = Measurement::new(self.name.clone(), parent_name, cpu_ticks);
+            let measurement = Measurement::new(self.name, parent_name, cpu_ticks);
             PROFILE_LOG.with(|log| {
                 log.borrow_mut().push(measurement);
             });
@@ -122,7 +162,7 @@ pub fn print_tree(log: &RefCell<Vec<Measurement>>) {
     // Same path measured N times -> one node with summed time and N calls.
     let mut nodes: HashMap<&str, Node> = HashMap::new();
     for m in log.iter() {
-        let n = nodes.entry(m.name.as_str()).or_default();
+        let n = nodes.entry(m.name).or_default();
         n.total += m.delta;
         n.calls += 1;
     }
@@ -130,15 +170,15 @@ pub fn print_tree(log: &RefCell<Vec<Measurement>>) {
     let mut edges: HashSet<(&str, &str)> = HashSet::new();
     let mut roots: Vec<&str> = Vec::new();
     for m in log.iter() {
-        match m.parent_name.as_deref() {
+        match m.parent_name {
             Some(p) if nodes.contains_key(p) => {
-                if edges.insert((p, m.name.as_str())) {
-                    nodes.get_mut(p).unwrap().children.push(&m.name);
+                if edges.insert((p, m.name)) {
+                    nodes.get_mut(p).unwrap().children.push(m.name);
                 }
             }
             _ => {
-                if !roots.contains(&m.name.as_str()) {
-                    roots.push(&m.name);
+                if !roots.contains(&m.name) {
+                    roots.push(m.name);
                 }
             }
         }
