@@ -68,18 +68,18 @@ fn main() {
     print_profiler_report(tsc_hz);
 }
 
-#[profile]
+#[cfg_attr(feature = "profiling", profile)]
 fn calc_distances(pairs: Vec<[f64; 4]>) -> f64 {
     let distances = pairs.iter().map(haversine::calculate).collect::<Vec<f64>>();
     distances.iter().sum::<f64>()
 }
 
-#[profile]
+#[cfg_attr(feature = "profiling", profile)]
 fn parse_json(input: Vec<u8>) -> Vec<[f64; 4]> {
     json::parse_pairs(&input).expect("Could not parse pairs")
 }
 
-#[profile]
+#[cfg_attr(feature = "profiling", profile)]
 fn read_input(args: &Args) -> Vec<u8> {
     std::fs::read(args.input.clone()).expect("Could not read file")
 }
