@@ -1,5 +1,6 @@
 use std::{
     arch::x86_64::_rdtsc,
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -69,24 +70,53 @@ pub fn ticks_to_ns(ticks: u64, tsc_hz: u64) -> u64 {
     ((ticks as u128 * 1_000_000_000) / tsc_hz as u128) as u64
 }
 
+fn ticks_to_ms(ticks: u64, tsc_hz: u64) -> f64 {
+    ticks as f64 * 1000.0 / tsc_hz as f64
+}
+
+// ---------------------------------------------------------------------------
+// Total program time (always available)
+// ---------------------------------------------------------------------------
+
+/// TSC value at `begin_profiling`; 0 if it was never called.
+static START_TSC: AtomicU64 = AtomicU64::new(0);
+
+pub fn begin_profiling() {
+    START_TSC.store(read_tsc(), Ordering::Relaxed);
+}
+
+/// Prints the total time since `begin_profiling`, followed by the per-function
+/// report when built with `--features profiling`.
+pub fn print_profiler_report(tsc_hz: u64) {
+    let end_tsc = read_tsc();
+    let start_tsc = START_TSC.load(Ordering::Relaxed);
+    let wall = if start_tsc != 0 {
+        end_tsc.wrapping_sub(start_tsc)
+    } else {
+        0
+    };
+
+    #[cfg(feature = "profiling")]
+    imp::print_report(wall, tsc_hz);
+
+    #[cfg(not(feature = "profiling"))]
+    println!(
+        "\nTotal time: {:.3}ms ({} ticks)",
+        ticks_to_ms(wall, tsc_hz),
+        wall
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Profiler (only with `--features profiling`)
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "profiling")]
-pub use imp::{Guard, begin_profiling, print_profiler_report, register_anchor};
-
-#[cfg(not(feature = "profiling"))]
-#[inline(always)]
-pub fn begin_profiling() {}
-
-#[cfg(not(feature = "profiling"))]
-#[inline(always)]
-pub fn print_profiler_report(_tsc_hz: u64) {}
+pub use imp::{Guard, register_anchor};
 
 #[cfg(feature = "profiling")]
 mod imp {
-    use super::read_tsc;
+    use super::{read_tsc, ticks_to_ms};
     use std::{
         cell::RefCell,
         cmp::Reverse,
@@ -153,7 +183,6 @@ mod imp {
         nodes: Vec<TreeNode>,
         current_anchor: usize,
         current_node: usize,
-        start_tsc: u64,
     }
 
     impl Profiler {
@@ -163,7 +192,6 @@ mod imp {
                 nodes: Vec::new(),
                 current_anchor: ROOT,
                 current_node: ROOT,
-                start_tsc: 0,
             }
         }
 
@@ -278,10 +306,6 @@ mod imp {
         }
     }
 
-    fn ticks_to_ms(ticks: u64, tsc_hz: u64) -> f64 {
-        ticks as f64 * 1000.0 / tsc_hz as f64
-    }
-
     fn pct(part: u64, total: u64) -> f64 {
         if total == 0 {
             0.0
@@ -306,21 +330,12 @@ mod imp {
         name.split_once("::").map_or(name, |(_, rest)| rest)
     }
 
-    pub fn begin_profiling() {
-        PROFILER.with_borrow_mut(|p| p.start_tsc = read_tsc());
-    }
-
-    pub fn print_profiler_report(tsc_hz: u64) {
-        let end_tsc = read_tsc();
-
+    /// `wall` is the time since `begin_profiling` (0 if it was never called).
+    pub(super) fn print_report(wall: u64, tsc_hz: u64) {
         PROFILER.with_borrow(|p| {
             let roots = p.children_sorted(ROOT);
             let profiled: u64 = roots.iter().map(|&r| p.nodes[r].inclusive).sum();
-            let total = if p.start_tsc != 0 {
-                end_tsc.wrapping_sub(p.start_tsc).max(profiled)
-            } else {
-                profiled
-            };
+            let total = wall.max(profiled);
 
             println!(
                 "\nProfiler report (total {:.3}ms, {} ticks)",
