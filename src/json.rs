@@ -1,5 +1,4 @@
-#[cfg(feature = "profiling")]
-use proc_macros::profile;
+use crate::profiler::profile;
 
 /// Naive parser for JSON string containing pairs of points. The only supported format is:
 /// ```json
@@ -8,9 +7,14 @@ use proc_macros::profile;
 ///    {"x0":147.7268925813784790, "y0":-29.2567384522948117, "x1":163.0052293198308462, "y1":-3.9442208853715357}
 /// ]}
 /// ```
-#[cfg_attr(feature = "profiling", profile)]
-pub fn parse_pairs(input: &[u8]) -> Result<Vec<[f64; 4]>, Box<dyn std::error::Error>> {
+pub fn parse(input: &[u8]) -> Result<Vec<[f64; 4]>, Box<dyn std::error::Error>> {
     naive_validate_json(input)?;
+
+    parse_pairs(input)
+}
+
+fn parse_pairs(input: &[u8]) -> Result<Vec<[f64; 4]>, Box<dyn std::error::Error>> {
+    profile!("parse_pairs", input.len());
 
     let mut index = 0;
     let mut pairs = Vec::new();
@@ -58,8 +62,9 @@ pub fn parse_pairs(input: &[u8]) -> Result<Vec<[f64; 4]>, Box<dyn std::error::Er
 /// Assumptions:
 /// - only ASCII characters
 /// - no [] and {} characters in keys and values
-#[cfg_attr(feature = "profiling", profile)]
 fn naive_validate_json(input: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    profile!("naive_validate_json", input.len());
+
     let mut stack = Vec::new();
     for byte in input {
         if !byte.is_ascii() {
@@ -87,7 +92,7 @@ mod tests {
     #[test]
     fn test_parse_pairs() {
         let input = br#"{"pairs":[{"x0":104.2012976847175310, "y0":11.0467543354408946, "x1":-75.7142017353818488, "y1":74.9748080350816508},{"x0":147.7268925813784790, "y0":-29.2567384522948117, "x1":163.0052293198308462, "y1":-3.9442208853715357}]}"#;
-        let pairs = parse_pairs(input).unwrap();
+        let pairs = parse(input).unwrap();
         assert_eq!(pairs.len(), 2);
         assert_eq!(
             pairs[0],

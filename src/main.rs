@@ -1,8 +1,8 @@
 use clap::Parser;
-use proc_macros::profile;
 use std::path::PathBuf;
 
 use crate::profiler::print_profiler_report;
+use crate::profiler::profile;
 
 mod haversine;
 mod json;
@@ -20,8 +20,9 @@ struct Args {
     answers: PathBuf,
 }
 
-#[profile]
 fn run() {
+    profile!("run", 0);
+
     let args = Args::parse();
 
     let input = read_input(&args);
@@ -68,18 +69,28 @@ fn main() {
     print_profiler_report(tsc_hz);
 }
 
-#[cfg_attr(feature = "profiling", profile)]
 fn calc_distances(pairs: Vec<[f64; 4]>) -> f64 {
+    profile!("calc_distances", pairs.len() * size_of::<[f64; 4]>());
+
     let distances = pairs.iter().map(haversine::calculate).collect::<Vec<f64>>();
     distances.iter().sum::<f64>()
 }
 
-#[cfg_attr(feature = "profiling", profile)]
 fn parse_json(input: Vec<u8>) -> Vec<[f64; 4]> {
-    json::parse_pairs(&input).expect("Could not parse pairs")
+    profile!("parse_json", input.len());
+
+    json::parse(&input).expect("Could not parse pairs")
 }
 
-#[cfg_attr(feature = "profiling", profile)]
 fn read_input(args: &Args) -> Vec<u8> {
-    std::fs::read(args.input.clone()).expect("Could not read file")
+    let file = std::fs::File::open(&args.input)
+        .expect("Could not open file");
+
+    let file_size = file
+        .metadata()
+        .expect("Could not get file metadata")
+        .len() as usize;
+
+    profile!("read_input_fs_read", file_size);
+    std::fs::read(&args.input).expect("Could not read file")
 }

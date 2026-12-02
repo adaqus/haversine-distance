@@ -9,4 +9,3 @@ profiling = []
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
-proc_macros = { path = "proc_macros" }
